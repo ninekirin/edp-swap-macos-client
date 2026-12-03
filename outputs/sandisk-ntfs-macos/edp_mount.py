@@ -245,7 +245,8 @@ def read_and_mount(fd, source, mount_point, operation):
         if storage.stat().st_uid != os.geteuid() or storage.stat().st_mode & 0o077:
             raise OSError('本机写入工作区目录必须仅由当前用户访问')
         identity = hashlib.sha256(header).hexdigest()
-        workspace = Workspace(fd, exchange, key, identity, storage)
+        probe = find_ntfs_tool('ntfs-3g.probe', 'EDP_NTFS_PROBE', required=False)
+        workspace = Workspace(fd, exchange, key, identity, storage, ntfs_probe=probe)
         workspace.prepare(resume_only=operation == ['--save'])
         if operation == ['--save']:
             count = workspace.commit()
@@ -353,13 +354,15 @@ def mount_from_terminal(source, operation):
                 subprocess.run(['/usr/sbin/diskutil', 'mount', partition], check=False)
 
 
-def find_ntfs_tool(name, override):
+def find_ntfs_tool(name, override, *, required=True):
     paths = os.pathsep.join((os.environ.get('PATH', ''), str(HERE / '.ntfs-tools' / 'bin'),
                              '/opt/homebrew/bin', '/opt/homebrew/sbin',
                              '/usr/local/bin', '/usr/local/sbin', '/opt/local/bin', '/opt/local/sbin'))
     tool = shutil.which(os.environ.get(override, name), path=paths)
     if not tool:
-        raise OSError(f'写入模式需要 {name}，请查看 README 的安装说明')
+        if required:
+            raise OSError(f'写入模式需要 {name}，请查看 README 的安装说明')
+        return None
     return str(Path(tool).resolve())
 
 

@@ -54,7 +54,7 @@ sudo .venv/bin/python -I edp_read.py /dev/rdisk4 list /
 ./挂载交换区.command --write
 ```
 
-如果只需要新增或覆盖一个文件，可以使用 NTFS-3G 自带的 `ntfscp`。这个路径无需 macFUSE，U 盘上的目标父目录须已存在。工具自动检测 `ntfscp`，也可以通过 `EDP_NTFS_COPY` 指定其绝对路径。
+如果只需要新增或覆盖一个文件，可以使用 NTFS-3G 自带的 `ntfscp`。这个路径无需 macFUSE，U 盘上的目标父目录须已存在。工具自动检测 `ntfscp`，也可以通过 `EDP_NTFS_COPY` 指定其绝对路径。带待检查标志的卷请使用 `--write`，`ntfscp` 会拒绝这样的卷。
 
 ```sh
 ./挂载交换区.command --put "$HOME/Downloads/要复制的文件" '/目标文件名'
@@ -67,6 +67,8 @@ sudo .venv/bin/python -I edp_read.py /dev/rdisk4 list /
 ```
 
 提交时先检查原盘已分配扇区与基线是否相符，再持久化原始和新密文的日志。写回只写交换区内变化的扇区及新分配的数据范围，刷盘后逐区间回读。中断时保留的日志可在下次使用写入命令时恢复。正常提交后清理本机工作区。保留的工作区含解密后的数据，存放在当前用户的 `~/Library/Application Support/edp-exchange-write/`。
+
+带待检查标志的卷会先复制到本机，用 NTFS-3G 的 `ntfs-3g.probe --readwrite` 在临时克隆上检查日志、休眠和可挂载性。通过检查才能编辑，并保留原来的 NTFS 标志。若原生检查拒绝写入，请在 Windows 用原厂程序解锁交换区，针对交换区盘符检查并修复 NTFS，再安全弹出。[Microsoft CHKDSK 文档](https://learn.microsoft.com/windows-server/administration/windows-commands/chkdsk)
 
 NTFS-3G 可使用 [macFUSE 文档推荐的 NTFS-3G 方案](https://github.com/macfuse/macfuse/wiki/Frequently-Asked-Questions)，搭配 [gromgit 的 Homebrew 公式](https://github.com/gromgit/homebrew-fuse)或 [MacPorts 的 NTFS-3G](https://ports.macports.org/port/ntfs-3g/)。Finder 写入需要可正常挂载的 [macFUSE FSKit 后端](https://github.com/macfuse/macfuse/wiki/FUSE-Backends)。
 

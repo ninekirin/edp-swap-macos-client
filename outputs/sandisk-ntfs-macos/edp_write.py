@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 
 from dissect.ntfs import NTFS
@@ -19,6 +20,8 @@ from edp_read import CHUNK, ExchangeStream, FormatError, SECTOR, read_ntfs_boot,
 
 # Darwin <sys/disk.h>: _IO('d', 22). Flush the USB device's write cache.
 DKIOCSYNCHRONIZECACHE = 0x20006416
+NTFS_DIRTY = 0x0001
+NTFS_CHECK_IN_PROGRESS = 0x4000
 
 
 def read_at(fd, size, offset):
@@ -101,13 +104,26 @@ def chunks(ranges):
 class Layout:
     geometry: tuple
     ranges: list
+    flags: int
+
+    @property
+    def dirty(self):
+        return bool(self.flags & NTFS_DIRTY)
+
+
+def volume_flags(fs):
+    volume_info = fs.mft.get(3).attributes[ATTRIBUTE_TYPE_CODE.VOLUME_INFORMATION].data()
+    if len(volume_info) < 12:
+        raise FormatError('NTFS 卷标志记录不完整')
+    flags = int.from_bytes(volume_info[10:12], 'little')
+    if flags & NTFS_CHECK_IN_PROGRESS:
+        raise FormatError('NTFS 标记为正在执行 CHKDSK，请在 Windows 完成检查并安全弹出')
+    return flags
 
 
 def ntfs_layout(stream, partition_size):
     fs = NTFS(stream)
-    volume_info = fs.mft.get(3).attributes[ATTRIBUTE_TYPE_CODE.VOLUME_INFORMATION].data()
-    if len(volume_info) < 12 or int.from_bytes(volume_info[10:12], 'little') & 1:
-        raise FormatError('NTFS 卷未干净关闭，无法准备或提交工作区')
+    flags = volume_flags(fs)
     boot = fs.boot_sector
     count = boot.NumberSectors
     cluster_size = fs.cluster_size
@@ -125,7 +141,7 @@ def ntfs_layout(stream, partition_size):
     ranges.extend((left * cluster_size, right * cluster_size)
                   for left, right in bitmap_ranges(bitmap, clusters) if left < right)
     info = (count, cluster_size, fs.serial, boot.MftStartLcn, boot.Mft2StartLcn)
-    return Layout(info, list(merge_ranges(ranges)))
+    return Layout(info, list(merge_ranges(ranges)), flags)
 
 
 def sync_directory(path):
@@ -239,10 +255,11 @@ class Transaction:
 
 
 class Workspace:
-    def __init__(self, fd, exchange, key, identity, storage):
+    def __init__(self, fd, exchange, key, identity, storage, *, ntfs_probe=None):
         self.fd = fd
         self.exchange = exchange
         self.key = key
+        self.ntfs_probe = ntfs_probe
         self.cipher = sm4_cipher(key)
         self.path = storage / identity
         self.path.mkdir(mode=0o700, exist_ok=True)
@@ -251,6 +268,22 @@ class Workspace:
         self.marker = self.path / 'ready'
         self.mount_point = self.path / 'ntfs'
         self.tx = Transaction(self.path / 'writeback.sqlite', fd, exchange, identity)
+
+    def verify_dirty_image(self, image):
+        if not self.ntfs_probe:
+            raise FormatError('NTFS 有待检查标志，需要安装 NTFS-3G 的 ntfs-3g.probe 后才能继续')
+        # A native read-write probe can make filesystem changes during open. Use a disposable clone.
+        with TemporaryDirectory(dir=self.path) as scratch:
+            copy = os.path.join(scratch, 'probe.img')
+            subprocess.run(['/bin/cp', '-c', '-p', str(image), copy], check=True)
+            result = subprocess.run([self.ntfs_probe, '--readwrite', copy], capture_output=True, text=True)
+            if result.returncode:
+                diagnostic = result.stderr.strip().replace(copy, '本机检查副本')
+                raise FormatError(
+                    f'NTFS 原生检查拒绝写入（状态 {result.returncode}）。'
+                    '请在 Windows 解锁交换区，完成文件系统检查后安全弹出。'
+                    + (f'\n{diagnostic}' if diagnostic else '')
+                )
 
     def discard(self):
         if self.tx.path.exists():
@@ -270,6 +303,10 @@ class Workspace:
         if self.marker.exists():
             if not self.base.is_file() or not self.work.is_file():
                 raise FormatError('保存中的本机工作区不完整')
+            with self.base.open('rb') as base:
+                layout = ntfs_layout(base, self.exchange.size)
+            if layout.dirty:
+                self.verify_dirty_image(self.base)
             print('继续使用上次保留的本机工作区。', flush=True)
             return
         if resume_only:
@@ -281,6 +318,10 @@ class Workspace:
             with ExchangeStream(self.fd, self.exchange.lba * SECTOR + self.exchange.size, self.exchange, self.key) as reader:
                 read_ntfs_boot(reader)
                 layout = ntfs_layout(reader, self.exchange.size)
+                if layout.dirty:
+                    print(f'NTFS 卷有待检查标志（0x{layout.flags:04x}），将对本机副本做原生检查。', flush=True)
+                    if not self.ntfs_probe:
+                        raise FormatError('需要安装 NTFS-3G 的 ntfs-3g.probe 后才能检查此卷')
                 allocated = sum(right - left for left, right in layout.ranges)
                 if shutil.disk_usage(self.path).free < allocated:
                     raise OSError(f'本机空间不足，基线镜像约需 {allocated:,} 字节')
@@ -290,6 +331,8 @@ class Workspace:
                         reader.seek(offset)
                         write_at(image.fileno(), reader.read(length), offset)
                     os.fsync(image.fileno())
+            if layout.dirty:
+                self.verify_dirty_image(self.base)
             subprocess.run(['/bin/cp', '-c', '-p', str(self.base), str(self.work)], check=True)
             os.chmod(self.base, 0o600)
             os.chmod(self.work, 0o600)
@@ -312,6 +355,13 @@ class Workspace:
             after = ntfs_layout(work, self.exchange.size)
             if before.geometry != after.geometry:
                 raise FormatError('NTFS 几何或卷标识发生变化，停止写回')
+            if before.dirty:
+                if before.flags != after.flags:
+                    raise FormatError('带待检查标志的 NTFS 卷标志发生变化，停止写回')
+                self.verify_dirty_image(self.base)
+                self.verify_dirty_image(self.work)
+            elif after.dirty:
+                raise FormatError('本机 NTFS 工作镜像未干净关闭，停止写回')
             for offset, size in chunks(before.ranges):
                 original = read_at(self.fd, size, device_offset + offset)
                 old_data = read_at(base.fileno(), size, offset)
@@ -349,7 +399,10 @@ class Workspace:
         if os.path.ismount(self.mount_point):
             raise OSError('请先卸载本机 NTFS 镜像')
         with self.work.open('rb') as image:
-            record = NTFS(image).mft.root
+            fs = NTFS(image)
+            if volume_flags(fs) & NTFS_DIRTY:
+                raise FormatError('ntfscp 拒绝操作带待检查标志的卷。请使用 --write 挂载已通过检查的副本')
+            record = fs.mft.root
             *parents, filename = target[1:].split('/')
             for part in parents:
                 record = record.get(part)
@@ -393,6 +446,8 @@ def mount_work_image(workspace, driver):
             time.sleep(0.2)
         else:
             raise OSError('等待 NTFS-3G 挂载本机镜像超时')
+        if os.statvfs(point).f_flag & os.ST_RDONLY:
+            raise FormatError('NTFS-3G 仅以只读方式打开了本机镜像，停止写回')
         yield point
         subprocess.run(['/sbin/umount', str(point)], check=True)
         if process.wait(timeout=15):
