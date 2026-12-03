@@ -1,0 +1,4 @@
+.ntfs-tools/
+.venv/
+.ruff_cache/
+__pycache__/

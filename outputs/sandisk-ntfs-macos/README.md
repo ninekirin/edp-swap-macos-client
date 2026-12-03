@@ -1,4 +1,4 @@
-# EDP 加密 U 盘的 macOS 只读工具
+# EDP 加密 U 盘的 macOS 工具
 
 `edp_read.py` 使用交换区口令，从这支 `SanDisk 3.2Gen1` 的原始扇区按需解密 NTFS 数据。它支持检查卷、列目录和导出单个文件。读取真盘需要在已能运行 `sudo dd` 的 macOS「终端」里执行。工具以只读方式打开设备，导出时由终端把标准输出重定向到本机文件。
 
@@ -12,7 +12,7 @@
 ./挂载交换区.command --watch
 ```
 
-挂载使用 macOS 自带的 WebDAV 客户端和只监听 `127.0.0.1` 的临时文件服务。管理员进程负责创建挂载点并取得设备只读句柄，文件服务以普通用户身份运行，从 NTFS 按需读取和解密。工具只读，不生成整盘明文镜像。口令每次从终端读取，不写入文件或钥匙串。监听随终端会话结束。
+默认挂载使用 macOS 自带的 WebDAV 客户端和只监听 `127.0.0.1` 的临时文件服务。管理员进程负责创建挂载点并取得设备只读句柄，文件服务以普通用户身份从 NTFS 按需读取和解密，口令从终端读取。监听随终端会话结束。
 
 ## 用终端检查和导出
 
@@ -44,6 +44,32 @@ sudo .venv/bin/python -I edp_read.py /dev/rdisk4 list /
 .venv/bin/python -I edp_read.py /path/to/usb_head.bin probe
 ```
 
+## 写入交换区
+
+普通双击仍使用只读模式。写入从本机 APFS 工作镜像开始，镜像只复制原 NTFS 已分配的范围，并通过 APFS 文件克隆生成工作副本。本机需有足够空间容纳已用数据、工作区变更和写回日志。
+
+在 Finder 读写需要 NTFS-3G 和已启用的 macFUSE FSKit 后端。安装 NTFS-3G 后，在工具目录运行下面的命令。Finder 中的文件新建、修改、重命名和删除更新本机 NTFS 副本。编辑完正常弹出 `/Volumes/交换区`，在终端输入 `s` 才提交到 U 盘。
+
+```sh
+./挂载交换区.command --write
+```
+
+如果只需要新增或覆盖一个文件，可以使用 NTFS-3G 自带的 `ntfscp`。这个路径无需 macFUSE，U 盘上的目标父目录须已存在。工具自动检测 `ntfscp`，也可以通过 `EDP_NTFS_COPY` 指定其绝对路径。
+
+```sh
+./挂载交换区.command --put "$HOME/Downloads/要复制的文件" '/目标文件名'
+```
+
+普通回车保留本机工作区，输入 `d` 放弃，之后可以用下面的命令单独提交保留的工作区。
+
+```sh
+./挂载交换区.command --save
+```
+
+提交时先检查原盘已分配扇区与基线是否相符，再持久化原始和新密文的日志。写回只写交换区内变化的扇区及新分配的数据范围，刷盘后逐区间回读。中断时保留的日志可在下次使用写入命令时恢复。正常提交后清理本机工作区。保留的工作区含解密后的数据，存放在当前用户的 `~/Library/Application Support/edp-exchange-write/`。
+
+NTFS-3G 可使用 [macFUSE 文档推荐的 NTFS-3G 方案](https://github.com/macfuse/macfuse/wiki/Frequently-Asked-Questions)，搭配 [gromgit 的 Homebrew 公式](https://github.com/gromgit/homebrew-fuse)或 [MacPorts 的 NTFS-3G](https://ports.macports.org/port/ntfs-3g/)。Finder 写入需要可正常挂载的 [macFUSE FSKit 后端](https://github.com/macfuse/macfuse/wiki/FUSE-Backends)。
+
 ## 盘上格式与解密顺序
 
 | 项目 | 本盘实测 |
@@ -66,3 +92,5 @@ sudo .venv/bin/python -I edp_read.py /dev/rdisk4 list /
 使用原始扇区镜像和补读密文验证了真实子目录的枚举与单个普通文件的完整导出。macOS 通过系统 WebDAV 挂载了由密文样本构建的测试卷，读出的文件与直接解密逐字节一致。分段读取、中文路径、只读限制和重新插入触发均通过测试。真盘设备节点到 Finder 的完整流程有待验证。
 
 公开项目展示了同系列 EDP 的元数据和驱动分析。本盘的设备身份、加密模式及 NTFS 类型以实测为准。[EDP 技术资料](https://github.com/daydream-wjh/edp-swap-macos-client/tree/7acd7f56e15776f00917093be485e68e47174db1/docs/reports)
+
+写入功能用独立的 NTFS 镜像和模拟 EDP 设备验证了新增文件、覆盖缩小、逐扇区回读、故障回滚及交换区边界保护。macOS WebDAV 的创建目录、覆盖、重命名及删除在本机工作目录上通过测试。Finder 到真盘的写入流程尚未验证。

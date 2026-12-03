@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Mount this EDP exchange volume via the macOS read-only WebDAV client."""
+"""Mount or update this EDP exchange volume on macOS."""
 
+from contextlib import contextmanager
 import fcntl
 import getpass
 import hashlib
@@ -10,7 +11,9 @@ import plistlib
 import pwd
 import re
 import secrets
+import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -23,9 +26,11 @@ from dissect.ntfs import NTFS
 from dissect.ntfs.c_ntfs import ATTRIBUTE_TYPE_CODE
 from dissect.ntfs.exceptions import Error as NTFSError, FileNotFoundError as NTFSNotFound
 from wsgidav.dav_provider import DAVCollection, DAVNonCollection, DAVProvider
+from wsgidav.fs_dav_provider import FilesystemProvider
 from wsgidav.wsgidav_app import WsgiDAVApp
 
 from edp_read import DEVICE_NAME, DISK_BYTES, ExchangeStream, open_source, parse_header, read_ntfs_boot, unlock
+from edp_write import Workspace, mount_work_image
 
 MOUNT_POINT = Path('/Volumes/交换区')
 HERE = Path(__file__).resolve().parent
@@ -142,14 +147,15 @@ class DavServer(Server):
             print('本机文件服务遇到请求错误。', file=sys.stderr)
 
 
-def make_dav_server(fs):
+def make_dav_server(fs, *, writable=False):
     share = '/' + secrets.token_hex(32)
+    provider = FilesystemProvider(str(fs), readonly=False) if writable else ExchangeProvider(fs)
     app = WsgiDAVApp({
-        'provider_mapping': {share: ExchangeProvider(fs)},
+        'provider_mapping': {share: provider},
         'simple_dc': {'user_mapping': {'*': True}},
         'dir_browser': {'enable': False},
         'property_manager': False,
-        'lock_storage': False,
+        'lock_storage': writable,
         'logging': {'enable': False},
         'verbose': 0,
     })
@@ -159,7 +165,10 @@ def make_dav_server(fs):
         if path != share and not path.startswith(share + '/'):
             start_response('404 Not Found', [('Content-Length', '0')])
             return [b'']
-        if environ['REQUEST_METHOD'] not in ('OPTIONS', 'PROPFIND', 'GET', 'HEAD'):
+        methods = ('OPTIONS', 'PROPFIND', 'GET', 'HEAD')
+        if writable:
+            methods += ('LOCK', 'UNLOCK', 'PUT', 'DELETE', 'MKCOL', 'MOVE', 'COPY')
+        if environ['REQUEST_METHOD'] not in methods:
             start_response('405 Method Not Allowed', [('Content-Length', '0')])
             return [b'']
         return app(environ, start_response)
@@ -175,22 +184,24 @@ def device_node_id(path):
     return node.st_rdev, node.st_ino, node.st_ctime_ns
 
 
-def mount_fs(fs, source, mount_point, stop):
+def mount_fs(fs, source, mount_point, stop, *, writable=False):
     initial_device = device_node_id(source) if source else None
-    server, url = make_dav_server(fs)
+    server, url = make_dav_server(fs, writable=writable)
     thread = threading.Thread(target=server.serve, daemon=True)
     thread.start()
     mounted = False
     try:
+        options = 'nodev,nosuid,noexec' if writable else 'rdonly,nodev,nosuid,noexec'
         attach = subprocess.run([
-            '/sbin/mount_webdav', '-S', '-v', '交换区', '-o', 'rdonly,nodev,nosuid,noexec',
+            '/sbin/mount_webdav', '-S', '-v', '交换区', '-o', options,
             url, str(mount_point),
         ], capture_output=True, text=True, timeout=40)
         if attach.returncode:
             diagnostic = attach.stderr.replace(url, '[本机 WebDAV]').strip()
             raise OSError(f'系统挂载失败（{attach.returncode}）{diagnostic}')
         mounted = True
-        print(f'已只读挂载 {mount_point}。在 Finder 中弹出，或按 Control-C 卸载。', flush=True)
+        mode = '读写工作区' if writable else '只读'
+        print(f'已挂载 {mount_point}（{mode}）。编辑完请在 Finder 中弹出，或按 Control-C 卸载。', flush=True)
         subprocess.run(['/usr/bin/open', str(mount_point)], check=False)
         while not stop.wait(2):
             if not os.path.ismount(mount_point):
@@ -208,20 +219,50 @@ def mount_fs(fs, source, mount_point, stop):
         if mounted and os.path.ismount(mount_point):
             result = subprocess.run(['/sbin/umount', str(mount_point)], check=False)
             if result.returncode:
-                print('有文件正在使用，正在强制断开只读卷。', file=sys.stderr)
-                subprocess.run(['/sbin/umount', '-f', str(mount_point)], check=False)
+                if writable:
+                    print('文件仍在使用，保留本机工作区。', file=sys.stderr)
+                else:
+                    print('有文件正在使用，正在强制断开只读卷。', file=sys.stderr)
+                    subprocess.run(['/sbin/umount', '-f', str(mount_point)], check=False)
         server.stop()
         thread.join(timeout=5)
+    if writable and os.path.ismount(mount_point):
+        raise OSError('读写工作区没有正常卸载，停止写回')
 
 
-def read_and_mount(fd, source, mount_point):
+def read_and_mount(fd, source, mount_point, operation):
+    header = os.pread(fd, 32768, 0)
     with warnings.catch_warnings():
         warnings.simplefilter('error', getpass.GetPassWarning)
-        exchange = parse_header(os.pread(fd, 32768, 0))
+        exchange = parse_header(header)
         key = unlock(exchange, getpass.getpass('交换区口令（区分大小写）: '))
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, lambda *_: stop.set())
+    if operation:
+        storage = Path.home() / 'Library' / 'Application Support' / 'edp-exchange-write'
+        storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if storage.stat().st_uid != os.geteuid() or storage.stat().st_mode & 0o077:
+            raise OSError('本机写入工作区目录必须仅由当前用户访问')
+        identity = hashlib.sha256(header).hexdigest()
+        workspace = Workspace(fd, exchange, key, identity, storage)
+        workspace.prepare(resume_only=operation == ['--save'])
+        if operation == ['--save']:
+            count = workspace.commit()
+            print(f'写回完成，{count} 个变更区间已回读校验。')
+            return
+        if operation[0] == '--put':
+            workspace.put_file(*operation[1:])
+        else:
+            with mount_work_image(workspace, operation[1]) as point:
+                mount_fs(point, source, mount_point, stop, writable=True)
+        choice = input('编辑已保留在本机。输入 s 保存到 U 盘，d 放弃，直接回车保留: ').strip().lower()
+        if choice == 's':
+            count = workspace.commit()
+            print(f'写回完成，{count} 个变更区间已回读校验。')
+        elif choice == 'd':
+            workspace.discard()
+        return
     with ExchangeStream(fd, DISK_BYTES, exchange, key) as stream:
         read_ntfs_boot(stream)
         mount_fs(NTFS(stream), source, mount_point, stop)
@@ -237,7 +278,25 @@ def cleanup_mount_dir(mount_point, directory):
             pass
 
 
-def mount_from_terminal(source):
+@contextmanager
+def create_mount_point(enabled, uid, gid):
+    if not enabled:
+        yield
+        return
+    try:
+        MOUNT_POINT.mkdir(mode=0o700)
+    except FileExistsError as error:
+        raise OSError(f'{MOUNT_POINT} 已存在，请先弹出该卷。') from error
+    point_stat = MOUNT_POINT.lstat()
+    directory = (point_stat.st_dev, point_stat.st_ino)
+    try:
+        os.chown(MOUNT_POINT, uid, gid)
+        yield
+    finally:
+        cleanup_mount_dir(MOUNT_POINT, directory)
+
+
+def mount_from_terminal(source, operation):
     if os.geteuid() != 0:
         raise OSError('请通过挂载入口运行，原始 U 盘需要 sudo 读取。')
     uid, gid = int(os.environ.get('SUDO_UID', 0)), int(os.environ.get('SUDO_GID', 0))
@@ -246,22 +305,30 @@ def mount_from_terminal(source):
     if source not in usb_candidates():
         raise OSError('未找到匹配容量的外置 U 盘。')
     fd, _ = open_source(source)
+    restore_boot = False
+    disk = source.replace('/dev/r', '/dev/', 1)
+    partition = disk + 's1'
     try:
-        parse_header(os.pread(fd, 32768, 0))
-        try:
-            MOUNT_POINT.mkdir(mode=0o700)
-        except FileExistsError as error:
-            raise OSError(f'{MOUNT_POINT} 已存在，请先弹出该卷。') from error
-        point_stat = MOUNT_POINT.lstat()
-        directory = (point_stat.st_dev, point_stat.st_ino)
-        try:
-            os.chown(MOUNT_POINT, uid, gid)
+        header = os.pread(fd, 32768, 0)
+        parse_header(header)
+        if operation:
+            initial_device = device_node_id(source)
+            part_info = plistlib.loads(subprocess.check_output(['/usr/sbin/diskutil', 'info', '-plist', partition]))
+            os.close(fd)
+            fd = None
+            subprocess.run(['/usr/sbin/diskutil', 'unmountDisk', disk], check=True)
+            restore_boot = bool(part_info.get('MountPoint'))
+            fd, _ = open_source(source, writable=True)
+            if os.pread(fd, 32768, 0) != header:
+                raise OSError('打开可写设备前 U 盘发生变化')
+        with create_mount_point(not operation or operation[0] == '--write', uid, gid):
             account = pwd.getpwuid(uid)
+            command = [sys.executable, '-E', '-s', str(HERE / 'edp_mount.py'), '--serve-fd', str(fd), source, *operation]
             process = subprocess.Popen(
-                [sys.executable, '-E', '-s', str(HERE / 'edp_mount.py'), '--serve-fd', str(fd), source],
+                command,
                 user=uid, group=gid, extra_groups=(),
                 env={'HOME': account.pw_dir, 'USER': account.pw_name, 'LOGNAME': account.pw_name,
-                     'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'},
+                     'LANG': 'en_US.UTF-8', 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin'},
                 pass_fds=(fd,),
             )
 
@@ -274,14 +341,29 @@ def mount_from_terminal(source):
             os.close(fd)
             fd = None
             return process.wait()
-        finally:
-            cleanup_mount_dir(MOUNT_POINT, directory)
     finally:
         if fd is not None:
             os.close(fd)
+        if restore_boot:
+            try:
+                same_device = device_node_id(source) == initial_device
+            except FileNotFoundError:
+                same_device = False
+            if same_device:
+                subprocess.run(['/usr/sbin/diskutil', 'mount', partition], check=False)
 
 
-def interactive(watch):
+def find_ntfs_tool(name, override):
+    paths = os.pathsep.join((os.environ.get('PATH', ''), str(HERE / '.ntfs-tools' / 'bin'),
+                             '/opt/homebrew/bin', '/opt/homebrew/sbin',
+                             '/usr/local/bin', '/usr/local/sbin', '/opt/local/bin', '/opt/local/sbin'))
+    tool = shutil.which(os.environ.get(override, name), path=paths)
+    if not tool:
+        raise OSError(f'写入模式需要 {name}，请查看 README 的安装说明')
+    return str(Path(tool).resolve())
+
+
+def interactive(watch, operation):
     # A per-user advisory lock covers the sudo prompt and the mounting session.
     state = Path.home() / 'Library' / 'Caches' / 'edp-exchange-mount'
     state.mkdir(mode=0o700, exist_ok=True)
@@ -301,7 +383,8 @@ def interactive(watch):
             present = set(candidates)
             mounted_candidates.intersection_update(present)
             if candidates and not mounted_candidates:
-                command = ['/usr/bin/sudo', sys.executable, '-E', '-s', str(HERE / 'edp_mount.py'), '--root', candidates[0]]
+                command = ['/usr/bin/sudo', sys.executable, '-E', '-s', str(HERE / 'edp_mount.py'),
+                           '--root', candidates[0], *operation]
                 result = subprocess.run(command, check=False)
                 if not watch:
                     return result.returncode
@@ -312,22 +395,42 @@ def interactive(watch):
 
 
 def main(args):
-    if args[:1] == ['--root'] and len(args) == 2:
-        return mount_from_terminal(args[1])
-    if args[:1] == ['--serve-fd'] and len(args) == 3:
+    if args[:1] == ['--root'] and len(args) >= 2:
+        validate_operation(args[2:])
+        return mount_from_terminal(args[1], args[2:])
+    if args[:1] == ['--serve-fd'] and len(args) >= 3:
+        validate_operation(args[3:])
         fd = int(args[1])
         if os.geteuid() == 0 or not stat.S_ISCHR(os.fstat(fd).st_mode):
             raise OSError('本机文件服务需要普通用户和原始设备的只读句柄。')
-        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
-            raise OSError('设备句柄必须是只读的。')
+        expected = os.O_RDWR if len(args) > 3 else os.O_RDONLY
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != expected:
+            raise OSError('设备句柄的访问模式与所选功能不匹配。')
         try:
-            read_and_mount(fd, args[2], MOUNT_POINT)
+            read_and_mount(fd, args[2], MOUNT_POINT, args[3:])
         finally:
             os.close(fd)
         return 0
-    if args not in ([], ['--watch']):
-        raise ValueError('用法：edp_mount.py [--watch]')
-    return interactive(bool(args))
+    if args == ['--save']:
+        return interactive(False, ['--save'])
+    if args[:1] == ['--put'] and len(args) == 3:
+        source = Path(args[1]).resolve(strict=True)
+        target = args[2]
+        if not source.is_file() or not target.startswith('/'):
+            raise ValueError('请指定本机普通文件及以 / 开头的 NTFS 目标路径')
+        if any(not part or part in ('.', '..') or any(c in part for c in '\\:*?"<>|\0')
+               for part in target[1:].split('/')):
+            raise ValueError('NTFS 目标路径包含不受支持的名称')
+        return interactive(False, ['--put', find_ntfs_tool('ntfscp', 'EDP_NTFS_COPY'), str(source), target])
+    if any(arg not in ('--watch', '--write') for arg in args) or len(args) != len(set(args)):
+        raise ValueError('用法：edp_mount.py [--watch] [--write]、--put LOCAL /NTFS/PATH 或 --save')
+    operation = ['--write', find_ntfs_tool('ntfs-3g', 'EDP_NTFS_DRIVER')] if '--write' in args else []
+    return interactive('--watch' in args, operation)
+
+
+def validate_operation(args):
+    if args and {'--save': 1, '--write': 2, '--put': 4}.get(args[0]) != len(args):
+        raise ValueError('写入操作参数无效')
 
 
 if __name__ == '__main__':
@@ -337,5 +440,5 @@ if __name__ == '__main__':
         sys.exit(130)
     except (EOFError, getpass.GetPassWarning):
         sys.exit('请在终端交互输入交换区口令。')
-    except (OSError, ValueError, NTFSError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, NTFSError, sqlite3.Error, subprocess.SubprocessError) as error:
         sys.exit(f'挂载失败：{error}')

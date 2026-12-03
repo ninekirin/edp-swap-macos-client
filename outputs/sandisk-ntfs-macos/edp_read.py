@@ -217,7 +217,7 @@ def unlock(exchange, password):
     return volume_key
 
 
-def open_source(source):
+def open_source(source, *, writable=False):
     device_path = re.fullmatch(r"/dev/r(disk\d+)", source)
     if device_path:
         info = plistlib.loads(subprocess.check_output([
@@ -230,10 +230,11 @@ def open_source(source):
         }
         if any(info.get(name) != value for name, value in expected.items()):
             raise FormatError("该设备的型号、容量或接口与此 U 盘不符")
-    elif not stat.S_ISREG(os.stat(source).st_mode):
+    elif writable or not stat.S_ISREG(os.stat(source).st_mode):
         raise FormatError("输入必须是普通镜像文件或完整的 /dev/rdiskN USB 设备")
 
-    fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+    mode = os.O_RDWR if writable else os.O_RDONLY
+    fd = os.open(source, mode | os.O_NONBLOCK)
     try:
         attributes = os.fstat(fd)
         if device_path and stat.S_ISCHR(attributes.st_mode):
