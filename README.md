@@ -16,6 +16,10 @@ Windows 下的原始链路            macOS 上的替代链路（本项目）
    └──── 写入即加密                 └──── 保存时加密写回 + 回读校验
 ```
 
+## SanDisk NTFS 交换区
+
+SanDisk `0781:55a3` 的 NTFS 交换区可以用[独立的 macOS 只读挂载工具](outputs/sandisk-ntfs-macos/README.md)解锁并挂载到 `/Volumes/交换区`。
+
 ## 为什么 Mac 上必须换一种做法
 
 | 障碍 | 后果 |

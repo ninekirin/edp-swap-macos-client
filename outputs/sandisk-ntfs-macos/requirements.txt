@@ -1,0 +1,4 @@
+cryptography==50.0.1
+dissect.ntfs==3.16
+WsgiDAV==4.4.1
+cheroot==11.1.2
