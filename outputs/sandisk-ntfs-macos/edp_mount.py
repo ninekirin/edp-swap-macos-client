@@ -30,7 +30,8 @@ from wsgidav.fs_dav_provider import FilesystemProvider
 from wsgidav.wsgidav_app import WsgiDAVApp
 
 from edp_read import DEVICE_NAME, DISK_BYTES, ExchangeStream, open_source, parse_header, read_ntfs_boot, unlock
-from edp_write import Workspace, mount_work_image
+from edp_overlay import Overlay, put_mounted_file
+from edp_write import Workspace, mount_work_image, volume_flags
 
 MOUNT_POINT = Path('/Volumes/交换区')
 HERE = Path(__file__).resolve().parent
@@ -245,14 +246,40 @@ def read_and_mount(fd, source, mount_point, operation):
         if storage.stat().st_uid != os.geteuid() or storage.stat().st_mode & 0o077:
             raise OSError('本机写入工作区目录必须仅由当前用户访问')
         identity = hashlib.sha256(header).hexdigest()
-        probe = find_ntfs_tool('ntfs-3g.probe', 'EDP_NTFS_PROBE', required=False)
-        workspace = Workspace(fd, exchange, key, identity, storage, ntfs_probe=probe)
-        workspace.prepare(resume_only=operation == ['--save'])
-        if operation == ['--save']:
+        overlay = Overlay(fd, exchange, key, identity, storage)
+        command = operation[0]
+        streamed = command in ('--write', '--put-thin') or (
+            command == '--save' and (overlay.db.exists() or overlay.tx.path.exists())
+        )
+        if streamed:
+            workspace = overlay
+            if overlay.initialize():
+                print('上次写回已完成，本次已重新校验设备。', flush=True)
+                if command == '--save':
+                    return
+            if command == '--save' and not overlay.has_changes():
+                raise OSError('该 U 盘没有待保存的按需工作区')
+        else:
+            probe = find_ntfs_tool('ntfs-3g.probe', 'EDP_NTFS_PROBE', required=False)
+            workspace = Workspace(fd, exchange, key, identity, storage, ntfs_probe=probe)
+            workspace.prepare(resume_only=command in ('--save', '--save-image'))
+        if command in ('--save', '--save-image'):
             count = workspace.commit()
             print(f'写回完成，{count} 个变更区间已回读校验。')
             return
-        if operation[0] == '--put':
+        if streamed:
+            with ExchangeStream(fd, DISK_BYTES, exchange, key) as original:
+                read_ntfs_boot(original)
+                volume_flags(NTFS(original))
+            print('按需读取交换区，仅在本机暂存变更扇区。', flush=True)
+            with overlay.mount_session() as device_socket:
+                env = dict(os.environ, EDP_BLOCK_SOCKET=str(device_socket))
+                with mount_work_image(overlay, operation[1], backend=operation[2], env=env) as point:
+                    if command == '--put-thin':
+                        put_mounted_file(point, *operation[3:])
+                    else:
+                        mount_fs(point, source, mount_point, stop, writable=True)
+        elif command == '--put':
             workspace.put_file(*operation[1:])
         else:
             with mount_work_image(workspace, operation[1]) as point:
@@ -322,7 +349,7 @@ def mount_from_terminal(source, operation):
             fd, _ = open_source(source, writable=True)
             if os.pread(fd, 32768, 0) != header:
                 raise OSError('打开可写设备前 U 盘发生变化')
-        with create_mount_point(not operation or operation[0] == '--write', uid, gid):
+        with create_mount_point(not operation or operation[0] in ('--write', '--write-image'), uid, gid):
             account = pwd.getpwuid(uid)
             command = [sys.executable, '-E', '-s', str(HERE / 'edp_mount.py'), '--serve-fd', str(fd), source, *operation]
             process = subprocess.Popen(
@@ -405,7 +432,7 @@ def main(args):
         validate_operation(args[3:])
         fd = int(args[1])
         if os.geteuid() == 0 or not stat.S_ISCHR(os.fstat(fd).st_mode):
-            raise OSError('本机文件服务需要普通用户和原始设备的只读句柄。')
+            raise OSError('本机文件服务需要普通用户和原始设备句柄。')
         expected = os.O_RDWR if len(args) > 3 else os.O_RDONLY
         if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != expected:
             raise OSError('设备句柄的访问模式与所选功能不匹配。')
@@ -414,8 +441,8 @@ def main(args):
         finally:
             os.close(fd)
         return 0
-    if args == ['--save']:
-        return interactive(False, ['--save'])
+    if args in (['--save'], ['--save-image']):
+        return interactive(False, args)
     if args[:1] == ['--put'] and len(args) == 3:
         source = Path(args[1]).resolve(strict=True)
         target = args[2]
@@ -424,16 +451,39 @@ def main(args):
         if any(not part or part in ('.', '..') or any(c in part for c in '\\:*?"<>|\0')
                for part in target[1:].split('/')):
             raise ValueError('NTFS 目标路径包含不受支持的名称')
+        bridge = find_ntfs_tool('ntfs-3g-edp', 'EDP_NTFS_BRIDGE', required=False)
+        if bridge:
+            return interactive(False, ['--put-thin', bridge, macfuse_backend(), str(source), target])
         return interactive(False, ['--put', find_ntfs_tool('ntfscp', 'EDP_NTFS_COPY'), str(source), target])
-    if any(arg not in ('--watch', '--write') for arg in args) or len(args) != len(set(args)):
-        raise ValueError('用法：edp_mount.py [--watch] [--write]、--put LOCAL /NTFS/PATH 或 --save')
-    operation = ['--write', find_ntfs_tool('ntfs-3g', 'EDP_NTFS_DRIVER')] if '--write' in args else []
+    if (any(arg not in ('--watch', '--write', '--write-image') for arg in args)
+            or len(args) != len(set(args)) or {'--write', '--write-image'} <= set(args)):
+        raise ValueError('用法：edp_mount.py [--watch] [--write | --write-image]、--put LOCAL /NTFS/PATH 或 --save')
+    operation = []
+    if '--write' in args:
+        bridge = find_ntfs_tool('ntfs-3g-edp', 'EDP_NTFS_BRIDGE', required=False)
+        if not bridge:
+            raise OSError('未找到按需 NTFS-3G 驱动，请先在工具目录运行 ./build-ntfs-bridge.sh')
+        operation = ['--write', bridge, macfuse_backend()]
+    elif '--write-image' in args:
+        operation = ['--write-image', find_ntfs_tool('ntfs-3g', 'EDP_NTFS_DRIVER')]
     return interactive('--watch' in args, operation)
 
 
 def validate_operation(args):
-    if args and {'--save': 1, '--write': 2, '--put': 4}.get(args[0]) != len(args):
+    sizes = {'--save': 1, '--save-image': 1, '--write': 3, '--write-image': 2, '--put': 4, '--put-thin': 5}
+    if args and sizes.get(args[0]) != len(args):
         raise ValueError('写入操作参数无效')
+    if args and args[0] in ('--write', '--put-thin') and args[2] not in ('kernel', 'fskit'):
+        raise ValueError('macFUSE 后端参数无效')
+
+
+def macfuse_backend():
+    local = HERE / '.ntfs-tools' / 'macfuse-backend'
+    default = local.read_text().strip() if local.is_file() else 'fskit'
+    backend = os.environ.get('EDP_MACFUSE_BACKEND', default)
+    if backend not in ('fskit', 'kernel'):
+        raise ValueError('EDP_MACFUSE_BACKEND 必须是 fskit 或 kernel')
+    return backend
 
 
 if __name__ == '__main__':

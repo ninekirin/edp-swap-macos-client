@@ -18,7 +18,7 @@ Windows 下的原始链路            macOS 上的替代链路（本项目）
 
 ## SanDisk NTFS 交换区
 
-SanDisk `0781:55a3` 的 NTFS 交换区可以用[独立的 macOS 工具](outputs/sandisk-ntfs-macos/README.md)解锁并挂载到 `/Volumes/交换区`，也可以在本机工作区编辑后执行加密写回。
+SanDisk `0781:55a3` 的 NTFS 交换区可以用[独立的 macOS 工具](outputs/sandisk-ntfs-macos/README.md)解锁并挂载到 `/Volumes/交换区`，也可以按需读取原盘，在 Finder 编辑后加密写回。
 
 ## 为什么 Mac 上必须换一种做法
 

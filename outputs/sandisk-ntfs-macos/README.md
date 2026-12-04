@@ -44,33 +44,40 @@ sudo .venv/bin/python -I edp_read.py /dev/rdisk4 list /
 .venv/bin/python -I edp_read.py /path/to/usb_head.bin probe
 ```
 
-## 写入交换区
+## 按需读写交换区
 
-普通双击仍使用只读模式。写入从本机 APFS 工作镜像开始，镜像只复制原 NTFS 已分配的范围，并通过 APFS 文件克隆生成工作副本。本机需有足够空间容纳已用数据、工作区变更和写回日志。
+普通双击使用只读模式。运行 `--write` 时，NTFS-3G 通过本机套接字按需读取并解密 U 盘扇区。它仍由 macFUSE 挂载，Finder 通过本机 WebDAV 访问。磁盘上的 `volume.ref` 是稀疏占位文件，本机只保存修改块的密文、已读区间的校验值和提交时的回滚日志。修改文件大小会影响本机暂存占用。
 
-在 Finder 读写需要 NTFS-3G 和已启用的 macFUSE FSKit 后端。安装 NTFS-3G 后，在工具目录运行下面的命令。Finder 中的文件新建、修改、重命名和删除更新本机 NTFS 副本。编辑完正常弹出 `/Volumes/交换区`，在终端输入 `s` 才提交到 U 盘。
+首次使用按需读写，需要在工具目录编译桥接驱动。依赖为 Xcode Command Line Tools、`pkg-config` 和 macFUSE 的 FUSE 2 SDK。脚本从上游取得固定版本的 NTFS-3G，校验 SHA-256，再把生成的驱动安装到本目录的 `.ntfs-tools/bin/`。[NTFS-3G 发布说明](https://github.com/tuxera/ntfs-3g/releases/tag/2026.11.30)
+
+在 Finder 编辑完后正常弹出 `/Volumes/交换区`，再在终端输入 `s` 将已暂存的变更加密写回。
 
 ```sh
+./build-ntfs-bridge.sh
 ./挂载交换区.command --write
 ```
 
-如果只需要新增或覆盖一个文件，可以使用 NTFS-3G 自带的 `ntfscp`。这个路径无需 macFUSE，U 盘上的目标父目录须已存在。工具自动检测 `ntfscp`，也可以通过 `EDP_NTFS_COPY` 指定其绝对路径。带待检查标志的卷请使用 `--write`，`ntfscp` 会拒绝这样的卷。
+默认使用 macFUSE 的 FSKit 后端。已启用 macFUSE 内核后端的 Mac 可以用 `EDP_MACFUSE_BACKEND=kernel ./挂载交换区.command --write`。[macFUSE 后端说明](https://github.com/macfuse/macfuse/wiki/FUSE-Backends)
+
+新增或覆盖单个文件时可直接使用 `--put`，目标父目录须已存在。装有桥接驱动时，这个命令也按需访问 NTFS。
 
 ```sh
 ./挂载交换区.command --put "$HOME/Downloads/要复制的文件" '/目标文件名'
 ```
 
-普通回车保留本机工作区，输入 `d` 放弃，之后可以用下面的命令单独提交保留的工作区。
+直接回车保留已正常卸载的修改，输入 `d` 放弃这些修改。之后可以用 `--save` 提交保留的修改。
 
 ```sh
 ./挂载交换区.command --save
 ```
 
-提交时先检查原盘已分配扇区与基线是否相符，再持久化原始和新密文的日志。写回只写交换区内变化的扇区及新分配的数据范围，刷盘后逐区间回读。中断时保留的日志可在下次使用写入命令时恢复。正常提交后清理本机工作区。保留的工作区含解密后的数据，存放在当前用户的 `~/Library/Application Support/edp-exchange-write/`。
+提交前会校验此前访问过的原盘区间。若原盘已被其他程序修改，提交会停止并保留暂存结果。写回只涉及交换区内有变化的块，先持久化原始和新密文的日志，刷盘后逐区间回读。挂载异常退出时，会把该次未正常卸载的修改隔离在本机，避免与之前已正常卸载的工作混用。暂存目录位于 `~/Library/Application Support/edp-exchange-write/`。
 
-带待检查标志的卷会先复制到本机，用 NTFS-3G 的 `ntfs-3g.probe --readwrite` 在临时克隆上检查日志、休眠和可挂载性。通过检查才能编辑，并保留原来的 NTFS 标志。若原生检查拒绝写入，请在 Windows 用原厂程序解锁交换区，针对交换区盘符检查并修复 NTFS，再安全弹出。[Microsoft CHKDSK 文档](https://learn.microsoft.com/windows-server/administration/windows-commands/chkdsk)
+按需模式由 NTFS-3G 检查 NTFS 日志和休眠状态。若拒绝读写，请在 Windows 用原厂程序解锁交换区，检查对应的交换区盘符，再安全弹出。[Microsoft CHKDSK 文档](https://learn.microsoft.com/windows-server/administration/windows-commands/chkdsk)
 
-NTFS-3G 可使用 [macFUSE 文档推荐的 NTFS-3G 方案](https://github.com/macfuse/macfuse/wiki/Frequently-Asked-Questions)，搭配 [gromgit 的 Homebrew 公式](https://github.com/gromgit/homebrew-fuse)或 [MacPorts 的 NTFS-3G](https://ports.macports.org/port/ntfs-3g/)。Finder 写入需要可正常挂载的 [macFUSE FSKit 后端](https://github.com/macfuse/macfuse/wiki/FUSE-Backends)。
+### 旧镜像模式
+
+`--write-image` 使用原有 APFS 工作镜像，首次运行需留出至少等于 NTFS 已分配空间的本机容量。可用 `--save-image` 提交旧镜像里保留的修改。未安装桥接驱动时，`--put` 继续使用 NTFS-3G 的 `ntfscp` 与旧镜像，带待检查标志的卷可通过按需模式使用。
 
 ## 盘上格式与解密顺序
 
@@ -95,4 +102,4 @@ NTFS-3G 可使用 [macFUSE 文档推荐的 NTFS-3G 方案](https://github.com/ma
 
 公开项目展示了同系列 EDP 的元数据和驱动分析。本盘的设备身份、加密模式及 NTFS 类型以实测为准。[EDP 技术资料](https://github.com/daydream-wjh/edp-swap-macos-client/tree/7acd7f56e15776f00917093be485e68e47174db1/docs/reports)
 
-写入功能用独立的 NTFS 镜像和模拟 EDP 设备验证了新增文件、覆盖缩小、逐扇区回读、故障回滚及交换区边界保护。macOS WebDAV 的创建目录、覆盖、重命名及删除在本机工作目录上通过测试。Finder 到真盘的写入流程尚未验证。
+按需写入在 macFUSE 内核后端、macOS WebDAV 和独立 NTFS 测试镜像上验证了新建、重命名、删除、加密写回和读回。可通过 `.venv/bin/python -m unittest test_overlay` 复测原盘冲突、暂存恢复、回滚和交换区边界保护。

@@ -429,14 +429,16 @@ class Workspace:
 
 
 @contextmanager
-def mount_work_image(workspace, driver):
+def mount_work_image(workspace, driver, *, backend='fskit', env=None):
     point = workspace.mount_point
     if os.path.ismount(point):
         raise OSError('上次的本机 NTFS 镜像还在挂载中，请先卸载')
     # FSKit is supported by macFUSE 5 on recent macOS. The driver is invoked as the logged-in user.
-    options = 'backend=fskit,no_detach,norecover,windows_names,nobrowse,noatime'
+    options = 'no_detach,norecover,windows_names,nobrowse,noatime'
+    if backend == 'fskit':
+        options = 'backend=fskit,' + options
     process = subprocess.Popen([driver, '-o', options, str(workspace.work), str(point)],
-                               stdin=subprocess.DEVNULL, start_new_session=True)
+                               stdin=subprocess.DEVNULL, start_new_session=True, env=env)
     try:
         for _ in range(150):
             if os.path.ismount(point):
