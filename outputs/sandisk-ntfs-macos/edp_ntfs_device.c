@@ -246,7 +246,8 @@ ntfs_volume *edp_ntfs_mount(const char *name, ntfs_mount_flags flags)
     struct ntfs_device *dev = ntfs_device_alloc(name, 0, &operations, NULL);
     if (!dev)
         return NULL;
-    ntfs_volume *vol = ntfs_device_mount(dev, flags);
+    /* The EDP writer must stop before FUSE setup if NTFS rejects writes. */
+    ntfs_volume *vol = ntfs_device_mount(dev, flags & ~NTFS_MNT_MAY_RDONLY);
     if (!vol) {
         int error = errno;
         ntfs_device_free(dev);

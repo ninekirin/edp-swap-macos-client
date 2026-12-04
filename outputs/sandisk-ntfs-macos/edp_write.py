@@ -444,7 +444,14 @@ def mount_work_image(workspace, driver, *, backend='fskit', env=None):
             if os.path.ismount(point):
                 break
             if process.poll() is not None:
-                raise OSError(f'NTFS-3G 挂载本机镜像失败（{process.returncode}）')
+                if process.returncode in (14, 15):
+                    reason = ('NTFS-3G 报告 Windows 缓存或休眠状态' if process.returncode == 14
+                              else 'NTFS 日志未正常关闭')
+                    raise FormatError(f'{reason}，暂时只能只读访问。请在 Windows 解锁交换区，'
+                                      '检查该卷并安全弹出后，再使用 --write。')
+                if process.returncode == 0:
+                    raise OSError('NTFS-3G 已退出，但 macOS 未建立挂载，请查看上方驱动输出')
+                raise OSError(f'NTFS-3G 未能建立挂载（退出码 {process.returncode}），请查看上方驱动输出')
             time.sleep(0.2)
         else:
             raise OSError('等待 NTFS-3G 挂载本机镜像超时')
